@@ -4,9 +4,12 @@ const moment = require("moment-timezone");
 const fs = require("fs");
 const cron = require("node-cron");
 const { google } = require("googleapis");
+const path = require("path");
 
 const app = express();
 const PORT = process.env.PORT || 1000;
+
+app.use(express.text({ type: '*/*' }));
 
 const API_KEY = process.env.APIKEY; 
 const BASE_URL = "https://api.tomorrow.io/v4/weather/forecast";
@@ -22,7 +25,74 @@ const auth = new google.auth.GoogleAuth({
   scopes: ["https://www.googleapis.com/auth/spreadsheets"],
 });
 
-// Inicialización cliente Google Sheets (para reusar)
+// ==========================================
+// SISTEMA DE LOGS REMOTOS
+// ==========================================
+const MAX_LOGS = 100;
+let systemLogs = [];
+
+app.post("/log", (req, res) => {
+  if (!req.body) return res.status(400).send("Empty body");
+  const timestamp = moment().tz("America/Argentina/Buenos_Aires").format("YYYY-MM-DD HH:mm:ss");
+  const logEntry = `[${timestamp}] ${req.body}`;
+  
+  systemLogs.unshift(logEntry);
+  if (systemLogs.length > MAX_LOGS) {
+    systemLogs.pop();
+  }
+  
+  res.status(200).send("Log guardado");
+});
+
+app.get("/logs", (req, res) => {
+  let html = "<!DOCTYPE html><html><head><meta charset=\"UTF-8\">";
+  html += "<style>body { background-color: #000; color: #0f0; font-family: 'Courier New', monospace; font-size: 14px; }</style>";
+  html += "</head><body><h2>Consola de Depuración Remota (Wemos D1)</h2><pre>";
+  
+  if (systemLogs.length === 0) {
+    html += "No hay registros recientes.\n";
+  } else {
+    systemLogs.forEach(log => {
+      html += log + "\n";
+    });
+  }
+  
+  html += "</pre></body></html>";
+  res.send(html);
+});
+
+// ==========================================
+// ENDPOINT PARA HTTP OTA UPDATE (ESP8266)
+// ==========================================
+app.use('/firmware', express.static(path.join(__dirname, 'firmware')));
+
+let ota_update_pending = false;
+
+// 1. URL para "dar la orden" manualmente
+app.get("/activar-ota", (req, res) => {
+  ota_update_pending = true;
+  res.send("Orden recibida. El Wemos detectará la bandera y se actualizará en los próximos 5 minutos.");
+});
+
+// 2. El Wemos consulta esta URL cada 5 minutos
+app.get("/check-ota-flag", (req, res) => {
+  res.json({ update_pending: ota_update_pending });
+});
+
+// 3. Ruta de descarga real
+app.get("/update", (req, res) => {
+  ota_update_pending = false; // La orden se consumió
+  
+  const currentVersion = req.headers['x-esp8266-version'];
+  const latestVersion = "V8"; // <-- ACTUALIZAR EN FUTURAS VERSIONES (ej. V9, V10)
+  
+  if (currentVersion === latestVersion) {
+    res.status(304).send("Not Modified");
+  } else {
+    res.redirect('/firmware/update.bin');
+  }
+});
+
 const clientPromise = auth.getClient();
 let sheets;
 
@@ -34,7 +104,6 @@ async function getSheets() {
   return sheets;
 }
 
-// Leer datos desde hoja (ahora A1:B3)
 async function loadRainData() {
   try {
     const sheets = await getSheets();
@@ -59,7 +128,6 @@ async function loadRainData() {
   }
 }
 
-// Guardar datos en hoja (A1:B3)
 async function saveRainData(data) {
   try {
     const sheets = await getSheets();
@@ -80,7 +148,6 @@ async function saveRainData(data) {
   }
 }
 
-// Verificar si es un nuevo día y reiniciar el acumulador si es necesario
 async function resetRainAccumulationIfNewDay() {
   const rainData = await loadRainData();
   const currentDate = moment()
@@ -104,7 +171,6 @@ async function resetEstadoRiegoIfNewDay() {
     const sheets = await getSheets();
     const currentDate = moment().tz("America/Argentina/Buenos_Aires").format("YYYY-MM-DD");
 
-    // Leer la última fecha de reseteo desde B5
     const response = await sheets.spreadsheets.values.get({
       spreadsheetId: SPREADSHEET_ID,
       range: `${SHEET_NAME}!B5`,
@@ -113,7 +179,6 @@ async function resetEstadoRiegoIfNewDay() {
     const lastReset = response.data.values?.[0]?.[0];
 
     if (lastReset !== currentDate) {
-      // Si es un nuevo día, resetear estadoRiego a 0 (en B4)
       await sheets.spreadsheets.values.update({
         spreadsheetId: SPREADSHEET_ID,
         range: `${SHEET_NAME}!B4`,
@@ -123,7 +188,6 @@ async function resetEstadoRiegoIfNewDay() {
         },
       });
 
-      // Guardar nueva fecha de reseteo en B5
       await sheets.spreadsheets.values.update({
         spreadsheetId: SPREADSHEET_ID,
         range: `${SHEET_NAME}!B5`,
@@ -151,7 +215,6 @@ cron.schedule("0 0 * * *", async () => {
     console.error("❌ Error durante el reset diario:", error);
   }
 });
-
 
 app.get("/weather/all", async (req, res) => {
   try {
@@ -187,7 +250,6 @@ app.get("/weather/all", async (req, res) => {
     const newRain = firstHourly.values?.rainAccumulation || 0;
     const newRainTime = firstHourly.time || null;
 
-    // Solo sumar si es un dato más nuevo que el último guardado
     let updatedRainAccumulation = rainData.rainAccumulation;
     if (newRainTime && newRainTime !== rainData.lastAccumulatedTime) {
       updatedRainAccumulation += newRain;
@@ -239,7 +301,6 @@ app.get("/weather", async (req, res) => {
     if (timesteps === "hourly") {
       const intervals = response.data.timelines.hourly;
 
-      // Solo sumamos acumulado nuevo si el tiempo es más reciente que el guardado
       let totalNewRain = 0;
       let latestTime = rainData.lastAccumulatedTime;
 
@@ -290,41 +351,12 @@ app.get("/weather", async (req, res) => {
   }
 });
 
-//const ntpClient = require("ntp-client");
-/*app.get("/time", (req, res) => {
-  ntpClient.getNetworkTime("2.ar.pool.ntp.org", 123, (err, date) => {
-    if (err) {
-      console.error("Error al obtener la hora NTP:", err);
-      return res.status(500).send("Error al obtener la hora");
-    }
-
-    // Ajustar a UTC-3 (Argentina)
-    const argentinaTime = new Date(date.getTime() - 3 * 60 * 60 * 1000);
-    const formattedArgentinaTime = argentinaTime.toISOString();
-
-    res.json({ time: formattedArgentinaTime });
-  });
-});*/
-
-// Endpoint para hora (USANDO HORA DEL SERVIDOR, NO NTP)
 app.get("/time", (req, res) => {
-  // Obtenemos la hora del sistema en zona horaria Argentina
   const now = moment().tz("America/Argentina/Buenos_Aires");
-  
-  // Formateamos EXACTAMENTE como lo espera tu Arduino: ISO 8601
-  // Ejemplo salida: "2025-12-30T16:15:17.140Z"
   const formattedTime = now.format("YYYY-MM-DDTHH:mm:ss.SSS") + "Z";
-
   res.json({ time: formattedTime });
 });
 
-// Helper para obtener sheets cliente
-async function getSheets() {
-  const client = await auth.getClient();
-  return google.sheets({ version: "v4", auth: client });
-}
-
-// Cargar estado riego desde Google Sheets (celda B4)
 async function cargarEstado() {
   try {
     const sheets = await getSheets();
@@ -337,14 +369,12 @@ async function cargarEstado() {
     if (rows && rows.length > 0 && rows[0][0] !== undefined) {
       let valorCelda = rows[0][0];
       
-      // Protección contra celdas vacías o texto
       if (!valorCelda || isNaN(valorCelda)) {
           valorCelda = "0"; 
       }
       
       const estado = parseInt(valorCelda, 10);
       
-      // AHORA INCLUIMOS EL 5 AQUÍ
       if ([0, 1, 2, 3, 4, 5].includes(estado)) { 
         return estado;
       }
@@ -357,7 +387,6 @@ async function cargarEstado() {
 
 async function guardarEstado(nuevoEstado) {
   try {
-    // AHORA INCLUIMOS EL 5 AQUÍ
     if (![0, 1, 2, 3, 4, 5].includes(nuevoEstado)) {
       throw new Error("Estado no válido para guardar");
     }
@@ -375,13 +404,11 @@ async function guardarEstado(nuevoEstado) {
   }
 }
 
-// Endpoint para obtener estado de riego
 app.get("/getRiegoEstado", async (req, res) => {
   const estado = await cargarEstado();
   res.json({ estado_riego: estado });
 });
 
-// Endpoint para actualizar estado de riego
 app.get("/setRiegoEstado", async (req, res) => {
   const estado = parseInt(req.query.riego_estado, 10);
 
@@ -393,34 +420,25 @@ app.get("/setRiegoEstado", async (req, res) => {
   }
 });
 
-
 app.get("/programacion-riego", async (req, res) => {
   try {
-    // Día de la semana actual: 0=Domingo, ..., 6=Sábado
     const ahora = moment().tz("America/Argentina/Buenos_Aires");
-    
-    // Día de la semana actual: 0=Domingo, ..., 6=Sábado
     const diaSemana = ahora.day();
-    
-    // Fecha actual
-    const mes = ahora.month() + 1; // month() va de 0 a 11
+    const mes = ahora.month() + 1; 
     const dia = ahora.date();
 
-    // Mapeo: índice en la fila de la hoja (lunes=B=0, ..., domingo=H=6)
     const mapaColumna = [6, 0, 1, 2, 3, 4, 5];
     const colIndex = mapaColumna[diaSemana];
 
-
-
     let rango;
     if ((mes === 12 && dia >= 21) || mes === 1 || mes === 2 || (mes === 3 && dia <= 20)) {
-      rango = "hoja1!B3:H4"; // Verano
+      rango = "hoja1!B3:H4"; 
     } else if ((mes === 3 && dia >= 21) || mes === 4 || (mes === 5 && dia <= 20)) {
-      rango = "hoja1!B7:H8"; // Otoño
+      rango = "hoja1!B7:H8"; 
     } else if ((mes === 5 && dia >= 21) || mes === 6 || mes === 7 || mes === 8 || (mes === 9 && dia <= 20)) {
-      rango = "hoja1!B11:H12"; // Invierno
+      rango = "hoja1!B11:H12"; 
     } else {
-      rango = "hoja1!B15:H16"; // Primavera
+      rango = "hoja1!B15:H16"; 
     }
 
     const sheets = await getSheets();
@@ -435,8 +453,8 @@ app.get("/programacion-riego", async (req, res) => {
       return res.status(400).json({ error: "Datos insuficientes en la hoja" });
     }
 
-    const dia_riego = values[0][colIndex] || "0";  // 1 o 0
-    const hora_riego = values[1][colIndex] || "";  // formato "hh:mm"
+    const dia_riego = values[0][colIndex] || "0";  
+    const hora_riego = values[1][colIndex] || "";  
 
     res.json({
       dia_riego,
@@ -449,12 +467,6 @@ app.get("/programacion-riego", async (req, res) => {
   }
 });
 
-
-
-// Iniciar servidor
 app.listen(PORT, () => {
   console.log(`Servidor ejecutándose en http://localhost:${PORT}`);
 });
-
-
-
